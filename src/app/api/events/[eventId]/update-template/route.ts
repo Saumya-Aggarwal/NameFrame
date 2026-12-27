@@ -5,7 +5,7 @@ import { prisma } from "@/lib/db";
 
 export async function PATCH(
   request: Request,
-  { params }: { params: { eventId: string } }
+  { params }: { params: Promise<{ eventId: string }> }
 ) {
   try {
     // Authenticate the user
@@ -18,7 +18,7 @@ export async function PATCH(
     }
 
     // Get the event ID from the URL params
-    const { eventId } = params;
+    const { eventId } = await params;
     
     // Parse the body of the request
     const { templateUrl } = await request.json();
