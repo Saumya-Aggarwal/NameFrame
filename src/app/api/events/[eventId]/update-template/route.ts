@@ -1,12 +1,11 @@
 import { NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
-import { PrismaClient } from "@prisma/client";
+import { prisma } from "@/lib/db";
 
-const prisma = new PrismaClient();
 
 export async function PATCH(
   request: Request,
-  { params }: { params: { eventId: string } }
+  { params }: { params: Promise<{ eventId: string }> }
 ) {
   try {
     // Authenticate the user
@@ -19,7 +18,7 @@ export async function PATCH(
     }
 
     // Get the event ID from the URL params
-    const { eventId } = params;
+    const { eventId } = await params;
     
     // Parse the body of the request
     const { templateUrl } = await request.json();
@@ -70,7 +69,7 @@ export async function PATCH(
     const updatedEvent = await prisma.event.update({
       where: { id: eventId },
       data: {
-        template: templateUrl,
+        templateId: updatedTemplate.id,
       },
     });
 
@@ -87,7 +86,5 @@ export async function PATCH(
       { success: false, error: "Failed to update template URL" },
       { status: 500 }
     );
-  } finally {
-    await prisma.$disconnect();
   }
 }
