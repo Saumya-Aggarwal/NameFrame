@@ -2,6 +2,7 @@ import { auth } from "@clerk/nextjs/server";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { prisma } from "@/lib/db";
+import { ADMIN_ACCESS_COOKIE, hasAdminAccess } from "@/lib/security/admin-access";
 import AdminAnalyticsClient from "./AdminAnalyticsClient";
 
 export default async function AdminPage() {
@@ -9,8 +10,8 @@ export default async function AdminPage() {
   if (!userId) redirect("/");
 
   const cookieStore = await cookies();
-  const pass = cookieStore.get("dev_admin_auth")?.value;
-  if (pass !== "ok") redirect("/analytics-dev");
+  const token = cookieStore.get(ADMIN_ACCESS_COOKIE)?.value;
+  if (!hasAdminAccess(token, userId)) redirect("/analytics-dev");
 
   const [users, events] = await Promise.all([
     prisma.user.findMany({
