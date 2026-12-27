@@ -4,6 +4,7 @@ export type DeliveryFailureCode =
   | "RATE_LIMITED"
   | "SMTP_POOL_EXHAUSTED"
   | "CERT_GENERATION_FAILED"
+  | "MAYBE_SENT"
   | "UNKNOWN";
 
 export function mapFailureCode(message?: string): DeliveryFailureCode {

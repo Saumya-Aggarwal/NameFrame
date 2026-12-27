@@ -5,6 +5,9 @@ import { enqueueEventBatch, processQueueTick } from "@/lib/delivery/service";
 import { prisma } from "@/lib/db";
 import { MAILING_SERVICE_DOWN_MESSAGE } from "@/lib/delivery/public-messages";
 
+// Processing stops by itself before this limit.
+export const maxDuration = 300;
+
 export async function POST(req: Request) {
   const startedAt = Date.now();
   try {
@@ -29,7 +32,7 @@ export async function POST(req: Request) {
 
     // Premium: trigger immediate processing tick.
     if (tier === DeliveryQueueTier.PREMIUM) {
-      await processQueueTick({ maxEventsPerTick: 1, participantsPerChunk: 5 });
+      await processQueueTick({ maxEventsPerTick: 1 });
     }
 
     const queueEvent = await prisma.deliveryQueueEvent.findUnique({

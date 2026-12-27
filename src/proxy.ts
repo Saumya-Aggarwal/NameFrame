@@ -9,6 +9,8 @@ const isPublicRoute = createRouteMatcher([
   "/verify(.*)",
   "/api/verify(.*)",
   "/api/webhooks/clerk",
+  // Called by Vercel's scheduler, not a signed-in user. The route checks CRON_SECRET itself.
+  "/api/cron/delivery/process",
 ]);
 
 export default clerkMiddleware(async (auth, request) => {
