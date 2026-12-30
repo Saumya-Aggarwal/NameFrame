@@ -63,6 +63,7 @@ const josefinSans = Josefin_Sans({
 });
 
 export const metadata: Metadata = {
+  metadataBase: new URL(getSiteUrl()),
   title: "NameFrame | Professional Certificate Generation Platform",
   description: "Create, customize, and distribute professional certificates for events, courses, and achievements with our all-in-one certificate management solution.",
   keywords: "certificate generator, event certificates, digital certificates, certificate management, certificate templates",
@@ -103,7 +104,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: "NameFrame | Professional Certificate Generation Platform",
     description: "Create, customize, and distribute professional certificates for events, courses, and achievements.",
-    images: ['/og-image.png'],
+    images: [{ url: '/og-image.png', width: 1200, height: 630, alt: 'NameFrame: create and send certificates in minutes' }],
     type: 'website',
     url: getSiteUrl(),
   },
@@ -111,7 +112,7 @@ export const metadata: Metadata = {
     card: 'summary_large_image',
     title: "NameFrame | Professional Certificate Generation Platform",
     description: "Create, customize, and distribute professional certificates for events, courses, and achievements.",
-    images: ['/og-image.png'],
+    images: [{ url: '/og-image.png', width: 1200, height: 630, alt: 'NameFrame: create and send certificates in minutes' }],
   }
 
 };
