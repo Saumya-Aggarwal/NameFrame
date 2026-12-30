@@ -1,7 +1,7 @@
 import { prisma } from "@/lib/db";
 import { buildParticipantCertificate } from "@/lib/certificate/pipeline";
 import { generateCertificateEmail } from "@/app/api/send-email/emailTemplate";
-import { sendWithProviderFallback } from "@/lib/delivery/providers";
+import { SendEmailResult, sendWithProviderFallback } from "@/lib/delivery/providers";
 import { DeliveryFailureCode, mapFailureCode } from "@/lib/delivery/error-codes";
 import {
   DeliveryJobStatus,
@@ -24,15 +24,27 @@ type EnqueueInput = {
 
 type QueueTickInput = {
   maxEventsPerTick?: number;
-  participantsPerChunk?: number;
+  timeBudgetMs?: number;
 };
 
 const DEFAULT_MAX_EVENTS_PER_TICK = 1;
-const DEFAULT_PARTICIPANTS_PER_CHUNK = 5;
+// Routes that process the queue may run for 300 seconds. Stop starting new
+// sends well before that, so a run is never cut off in the middle of one.
+const DEFAULT_TIME_BUDGET_MS = 220 * 1000;
+// Longer than any run can last, so a RUNNING batch this old has crashed.
+const STALE_RUN_MS = 10 * 60 * 1000;
+// A batch nobody started for this long is failed instead of sent, so that
+// people don't get old emails by surprise after an outage.
+const MAX_START_DELAY_MS = 72 * 60 * 60 * 1000;
+const MAX_ITEM_ATTEMPTS = 3;
+// lastError of an item while its email is being sent.
+const IN_FLIGHT = "IN_FLIGHT";
+const NOT_IN_FLIGHT = { OR: [{ lastError: null }, { lastError: { not: IN_FLIGHT } }] };
 const NON_RETRYABLE_FAILURE_CODES: ReadonlySet<DeliveryFailureCode> = new Set([
   "INVALID_EMAIL",
   "SMTP_POOL_EXHAUSTED",
   "PROVIDER_REJECTED",
+  "MAYBE_SENT",
 ]);
 
 function now() {
@@ -59,53 +71,53 @@ async function assertEventOwner(eventId: string, userId: string) {
 
 export async function enqueueEventBatch(input: EnqueueInput) {
   await assertEventOwner(input.eventId, input.requestedById);
-  const existingPending = await prisma.deliveryQueueEvent.findFirst({
-    where: {
-      eventId: input.eventId,
-      status: { in: [DeliveryQueueEventStatus.PENDING, DeliveryQueueEventStatus.RUNNING] },
+
+  return prisma.$transaction(
+    async (tx) => {
+      // Two quick clicks must not create two batches for the same people.
+      await tx.$queryRaw`SELECT "id" FROM "Event" WHERE "id" = ${input.eventId} FOR UPDATE`;
+
+      const existingPending = await tx.deliveryQueueEvent.findFirst({
+        where: {
+          eventId: input.eventId,
+          status: { in: [DeliveryQueueEventStatus.PENDING, DeliveryQueueEventStatus.RUNNING] },
+        },
+        select: { id: true },
+      });
+
+      if (existingPending) {
+        return { queueEventId: existingPending.id, alreadyQueued: true };
+      }
+
+      const participants = await tx.participant.findMany({
+        where: { eventId: input.eventId, emailed: false },
+        select: { id: true },
+      });
+
+      const queueEvent = await tx.deliveryQueueEvent.create({
+        data: {
+          eventId: input.eventId,
+          requestedById: input.requestedById,
+          tier: input.tier,
+          status: DeliveryQueueEventStatus.PENDING,
+          scheduledFor: input.scheduledFor ?? null,
+          subject: input.subject,
+          transcript: input.transcript,
+          items: {
+            create: participants.map((participant) => ({
+              participantId: participant.id,
+              status: DeliveryQueueItemStatus.PENDING,
+              lastError: null,
+            })),
+          },
+        },
+        select: { id: true },
+      });
+
+      return { queueEventId: queueEvent.id, alreadyQueued: false };
     },
-    select: { id: true },
-  });
-
-  if (existingPending) {
-    return { queueEventId: existingPending.id, alreadyQueued: true };
-  }
-
-  const participants = await prisma.participant.findMany({
-    where: { eventId: input.eventId, emailed: false },
-    select: { id: true },
-  });
-
-  const queueEvent = await prisma.deliveryQueueEvent.create({
-    data: {
-      eventId: input.eventId,
-      requestedById: input.requestedById,
-      tier: input.tier,
-      status: DeliveryQueueEventStatus.PENDING,
-      scheduledFor: input.scheduledFor ?? null,
-      subject: input.subject,
-      transcript: input.transcript,
-      items: {
-        create: participants.map((participant) => ({
-          participantId: participant.id,
-          status: DeliveryQueueItemStatus.PENDING,
-          lastError: null,
-        })),
-      },
-    },
-    select: { id: true },
-  });
-
-  return { queueEventId: queueEvent.id, alreadyQueued: false };
-}
-
-async function getQueuedEmailPayload(queueEventId: string) {
-  const queueEvent = await prisma.deliveryQueueEvent.findUnique({
-    where: { id: queueEventId },
-    select: { subject: true, transcript: true },
-  });
-  if (!queueEvent) throw new Error("Queue payload missing");
-  return queueEvent;
+    { maxWait: 10000, timeout: 30000 }
+  );
 }
 
 export async function sendSingleParticipant(input: {
@@ -270,8 +282,16 @@ export async function sendSingleParticipant(input: {
 async function pickNextQueueEvents(limit: number) {
   const eligible = await prisma.deliveryQueueEvent.findMany({
     where: {
-      status: DeliveryQueueEventStatus.PENDING,
-      OR: [{ scheduledFor: null }, { scheduledFor: { lte: now() } }],
+      OR: [
+        {
+          status: DeliveryQueueEventStatus.PENDING,
+          OR: [{ scheduledFor: null }, { scheduledFor: { lte: now() } }],
+        },
+        {
+          status: DeliveryQueueEventStatus.RUNNING,
+          startedAt: { lt: new Date(Date.now() - STALE_RUN_MS) },
+        },
+      ],
     },
     include: {
       items: {
@@ -296,249 +316,208 @@ async function pickNextQueueEvents(limit: number) {
   return scored.sort((a, b) => b.score - a.score).slice(0, limit);
 }
 
-async function processQueueEvent(queueEventId: string, chunkSize: number) {
-  const lock = await prisma.deliveryQueueEvent.updateMany({
-    where: { id: queueEventId, status: DeliveryQueueEventStatus.PENDING },
+// Takes the batch for this run. Only one run can win, and the returned start
+// time identifies the winner when it hands the batch back.
+async function claimQueueEvent(queueEventId: string) {
+  const startedAt = now();
+  const claimed = await prisma.deliveryQueueEvent.updateMany({
+    where: {
+      id: queueEventId,
+      OR: [
+        { status: DeliveryQueueEventStatus.PENDING },
+        {
+          status: DeliveryQueueEventStatus.RUNNING,
+          startedAt: { lt: new Date(startedAt.getTime() - STALE_RUN_MS) },
+        },
+      ],
+    },
     data: {
       status: DeliveryQueueEventStatus.RUNNING,
-      startedAt: now(),
+      startedAt,
       attemptCount: { increment: 1 },
     },
   });
-  if (lock.count === 0) return;
+  return claimed.count === 1 ? startedAt : null;
+}
 
-  const queueEvent = await prisma.deliveryQueueEvent.findUnique({
-    where: { id: queueEventId },
-    include: {
-      event: { select: { id: true, title: true, userId: true } },
-      items: {
-        where: { status: DeliveryQueueItemStatus.PENDING },
-        include: {
-          participant: {
-            select: { id: true, name: true, email: true },
-          },
-        },
-      },
+// An item still in flight when no run is working on it was cut off, so its
+// email may have gone out. Fail it for the organizer to decide on, never resend.
+async function failInterruptedItems(queueEventId: string) {
+  await prisma.deliveryQueueItem.updateMany({
+    where: { queueEventId, status: DeliveryQueueItemStatus.PENDING, lastError: IN_FLIGHT },
+    data: {
+      status: DeliveryQueueItemStatus.FAILED,
+      lastError: "MAYBE_SENT:Sending was interrupted, so this email may already have been delivered",
     },
   });
-  if (!queueEvent) return;
+}
 
-  const payload = await getQueuedEmailPayload(queueEventId);
-  const participantItems = queueEvent.items;
+async function findNextQueueItem(queueEventId: string) {
+  return prisma.deliveryQueueItem.findFirst({
+    where: { queueEventId, status: DeliveryQueueItemStatus.PENDING, ...NOT_IN_FLIGHT },
+    // Fewest attempts first: failures are retried after everyone had a turn.
+    orderBy: [{ attemptCount: "asc" }, { createdAt: "asc" }, { id: "asc" }],
+    include: { participant: { select: { id: true, name: true, email: true, emailed: true } } },
+  });
+}
 
-  const failedIds = new Set<string>();
+type QueueItemWithParticipant = NonNullable<Awaited<ReturnType<typeof findNextQueueItem>>>;
 
-  for (let i = 0; i < participantItems.length; i += chunkSize) {
-    const chunk = participantItems.slice(i, i + chunkSize);
-    for (const item of chunk) {
-      try {
-        const built = await buildParticipantCertificate({
-          userId: queueEvent.event.userId,
-          eventId: queueEvent.event.id,
-          participantId: item.participantId,
-        });
-        const certResponse = await fetch(built.certificateUrl);
-        if (!certResponse.ok) throw new Error("Certificate fetch failed");
-        const certBase64 = Buffer.from(await certResponse.arrayBuffer()).toString("base64");
+type QueueEventPayload = {
+  subject: string;
+  transcript: string;
+  event: { id: string; title: string; userId: string };
+};
 
-        const html = generateCertificateEmail({
-          subject: payload.subject,
-          eventTitle: queueEvent.event.title,
-          participantName: item.participant.name,
-          transcript: payload.transcript,
-          certificateUrl: built.certificateUrl,
-          verificationCode: built.verificationCode,
-        });
+async function sendQueueItem(
+  queueEvent: QueueEventPayload,
+  item: QueueItemWithParticipant
+): Promise<SendEmailResult> {
+  const { event, subject } = queueEvent;
+  const { participant } = item;
+  try {
+    const built = await buildParticipantCertificate({
+      userId: event.userId,
+      eventId: event.id,
+      participantId: participant.id,
+    });
+    const certResponse = await fetch(built.certificateUrl, { signal: AbortSignal.timeout(20000) });
+    if (!certResponse.ok) throw new Error("Certificate fetch failed");
+    const certBase64 = Buffer.from(await certResponse.arrayBuffer()).toString("base64");
 
-        const sendResult = await sendWithProviderFallback({
-          to: item.participant.email,
-          subject: payload.subject,
-          html,
-          attachments: [
-            {
-              filename: `${item.participant.name.replace(/\s+/g, "_")}_certificate.png`,
-              contentBase64: certBase64,
-            },
-          ],
-        });
+    const html = generateCertificateEmail({
+      subject,
+      eventTitle: event.title,
+      participantName: participant.name,
+      transcript: queueEvent.transcript
+        .replace(/\{name\}/g, () => participant.name)
+        .replace(/\{event\}/g, () => event.title),
+      certificateUrl: built.certificateUrl,
+      verificationCode: built.verificationCode,
+    });
 
-        await prisma.deliveryQueueItem.update({
-          where: { id: item.id },
-          data: {
-            status: sendResult.ok ? DeliveryQueueItemStatus.SENT : DeliveryQueueItemStatus.PENDING,
-            attemptCount: { increment: 1 },
-            lastError: sendResult.ok
-              ? null
-              : `${sendResult.failureCode || "UNKNOWN"}:${sendResult.errorMessage || "Send failed"}`,
-            lastTriedAt: now(),
-            sentAt: sendResult.ok ? now() : null,
-            provider: sendResult.provider,
-            providerMessageId: sendResult.providerMessageId ?? null,
-          },
-        });
+    return await sendWithProviderFallback({
+      to: participant.email,
+      subject,
+      html,
+      attachments: [
+        {
+          filename: `${participant.name.replace(/\s+/g, "_")}_certificate.png`,
+          contentBase64: certBase64,
+        },
+      ],
+      idempotencyKey: `delivery-queue-item/${item.id}`,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Send failed";
+    return {
+      ok: false,
+      provider: EmailProvider.NODEMAILER,
+      errorMessage: message,
+      failureCode: mapFailureCode(message),
+    };
+  }
+}
 
-        if (sendResult.ok) {
-          await prisma.participant.update({
-            where: { id: item.participantId },
-            data: { emailed: true },
-          });
-        } else {
-          failedIds.add(item.id);
-        }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "Send failed";
-        await prisma.deliveryQueueItem.update({
-          where: { id: item.id },
-          data: {
-            status: DeliveryQueueItemStatus.PENDING,
-            attemptCount: { increment: 1 },
-            lastError: `${mapFailureCode(message)}:${message}`,
-            lastTriedAt: now(),
-          },
-        });
-        failedIds.add(item.id);
-      }
-    }
-
-    // immediate retry once for failures in this chunk
-    for (const item of chunk.filter((x) => failedIds.has(x.id))) {
-      try {
-        const refreshed = await prisma.deliveryQueueItem.findUnique({
-          where: { id: item.id },
-          include: { participant: true },
-        });
-        if (!refreshed || refreshed.status === DeliveryQueueItemStatus.SENT) continue;
-
-        const built = await buildParticipantCertificate({
-          userId: queueEvent.event.userId,
-          eventId: queueEvent.event.id,
-          participantId: item.participantId,
-        });
-        const certResponse = await fetch(built.certificateUrl);
-        if (!certResponse.ok) throw new Error("Certificate fetch failed");
-        const certBase64 = Buffer.from(await certResponse.arrayBuffer()).toString("base64");
-
-        const html = generateCertificateEmail({
-          subject: payload.subject,
-          eventTitle: queueEvent.event.title,
-          participantName: refreshed.participant.name,
-          transcript: payload.transcript,
-          certificateUrl: built.certificateUrl,
-          verificationCode: built.verificationCode,
-        });
-
-        const sendResult = await sendWithProviderFallback({
-          to: refreshed.participant.email,
-          subject: payload.subject,
-          html,
-          attachments: [
-            {
-              filename: `${refreshed.participant.name.replace(/\s+/g, "_")}_certificate.png`,
-              contentBase64: certBase64,
-            },
-          ],
-        });
-
-        await prisma.deliveryQueueItem.update({
-          where: { id: item.id },
-          data: {
-            status: sendResult.ok ? DeliveryQueueItemStatus.SENT : DeliveryQueueItemStatus.PENDING,
-            attemptCount: { increment: 1 },
-            lastError: sendResult.ok
-              ? null
-              : `${sendResult.failureCode || "UNKNOWN"}:${sendResult.errorMessage || "Send failed"}`,
-            lastTriedAt: now(),
-            sentAt: sendResult.ok ? now() : null,
-            provider: sendResult.provider,
-            providerMessageId: sendResult.providerMessageId ?? null,
-          },
-        });
-        if (sendResult.ok) {
-          await prisma.participant.update({
-            where: { id: item.participantId },
-            data: { emailed: true },
-          });
-          failedIds.delete(item.id);
-        }
-      } catch {
-        // keep failed for final sweep
-      }
-    }
+async function deliverQueueItem(queueEvent: QueueEventPayload, item: QueueItemWithParticipant) {
+  // The organizer may have sent this one on its own while it was waiting.
+  if (item.participant.emailed) {
+    await prisma.deliveryQueueItem.updateMany({
+      where: { id: item.id, status: DeliveryQueueItemStatus.PENDING, ...NOT_IN_FLIGHT },
+      data: { status: DeliveryQueueItemStatus.SENT, lastError: null },
+    });
+    return;
   }
 
-  // final sweep one more try on all unsent
-  const stillPending = await prisma.deliveryQueueItem.findMany({
+  // Record the attempt before sending, so no other run can send it as well.
+  const claimed = await prisma.deliveryQueueItem.updateMany({
     where: {
-      queueEventId,
+      id: item.id,
       status: DeliveryQueueItemStatus.PENDING,
+      attemptCount: item.attemptCount,
+      ...NOT_IN_FLIGHT,
     },
-    include: { participant: true },
+    data: { attemptCount: { increment: 1 }, lastError: IN_FLIGHT, lastTriedAt: now() },
   });
+  if (claimed.count === 0) return;
 
-  for (const item of stillPending) {
-    try {
-      const built = await buildParticipantCertificate({
-        userId: queueEvent.event.userId,
-        eventId: queueEvent.event.id,
-        participantId: item.participantId,
-      });
-      const certResponse = await fetch(built.certificateUrl);
-      if (!certResponse.ok) throw new Error("Certificate fetch failed");
-      const certBase64 = Buffer.from(await certResponse.arrayBuffer()).toString("base64");
+  const sendResult = await sendQueueItem(queueEvent, item);
 
-      const html = generateCertificateEmail({
-        subject: payload.subject,
-        eventTitle: queueEvent.event.title,
-        participantName: item.participant.name,
-        transcript: payload.transcript,
-        certificateUrl: built.certificateUrl,
-        verificationCode: built.verificationCode,
-      });
-
-      const sendResult = await sendWithProviderFallback({
-        to: item.participant.email,
-        subject: payload.subject,
-        html,
-        attachments: [
-          {
-            filename: `${item.participant.name.replace(/\s+/g, "_")}_certificate.png`,
-            contentBase64: certBase64,
-          },
-        ],
-      });
-
-      await prisma.deliveryQueueItem.update({
+  if (sendResult.ok) {
+    await prisma.$transaction([
+      prisma.deliveryQueueItem.update({
         where: { id: item.id },
         data: {
-          status: sendResult.ok ? DeliveryQueueItemStatus.SENT : DeliveryQueueItemStatus.FAILED,
-          attemptCount: { increment: 1 },
-          lastError: sendResult.ok
-            ? null
-            : `${sendResult.failureCode || "UNKNOWN"}:${sendResult.errorMessage || "Send failed"}`,
-          lastTriedAt: now(),
-          sentAt: sendResult.ok ? now() : null,
+          status: DeliveryQueueItemStatus.SENT,
+          lastError: null,
+          sentAt: now(),
           provider: sendResult.provider,
           providerMessageId: sendResult.providerMessageId ?? null,
         },
-      });
-      if (sendResult.ok) {
-        await prisma.participant.update({
-          where: { id: item.participantId },
-          data: { emailed: true },
-        });
-      }
+      }),
+      prisma.participant.update({
+        where: { id: item.participantId },
+        data: { emailed: true },
+      }),
+    ]);
+    return;
+  }
+
+  const failureCode = sendResult.failureCode || "UNKNOWN";
+  const giveUp =
+    item.attemptCount + 1 >= MAX_ITEM_ATTEMPTS ||
+    failureCode === "MAYBE_SENT" ||
+    failureCode === "INVALID_EMAIL";
+  await prisma.deliveryQueueItem.update({
+    where: { id: item.id },
+    data: {
+      status: giveUp ? DeliveryQueueItemStatus.FAILED : DeliveryQueueItemStatus.PENDING,
+      lastError: `${failureCode}:${sendResult.errorMessage || "Send failed"}`,
+      provider: sendResult.provider,
+    },
+  });
+  if (failureCode === "RATE_LIMITED") await sleep(1000);
+}
+
+async function processQueueEvent(queueEventId: string, deadline: number) {
+  const startedAt = await claimQueueEvent(queueEventId);
+  if (!startedAt) return false;
+
+  await failInterruptedItems(queueEventId);
+
+  const queueEvent = await prisma.deliveryQueueEvent.findUnique({
+    where: { id: queueEventId },
+    include: { event: { select: { id: true, title: true, userId: true } } },
+  });
+  if (!queueEvent) return false;
+
+  const dueAt = queueEvent.scheduledFor ?? queueEvent.enqueuedAt;
+  const isFirstRun = queueEvent.attemptCount === 1;
+  if (isFirstRun && startedAt.getTime() - dueAt.getTime() > MAX_START_DELAY_MS) {
+    await prisma.deliveryQueueItem.updateMany({
+      where: { queueEventId, status: DeliveryQueueItemStatus.PENDING },
+      data: {
+        status: DeliveryQueueItemStatus.FAILED,
+        lastError: "EXPIRED:Waited too long to be sent, send it again if it is still wanted",
+      },
+    });
+  }
+
+  while (Date.now() < deadline) {
+    const item = await findNextQueueItem(queueEventId);
+    if (!item) break;
+    try {
+      await deliverQueueItem(queueEvent, item);
     } catch (error) {
-      await prisma.deliveryQueueItem.update({
-        where: { id: item.id },
-        data: {
-          status: DeliveryQueueItemStatus.FAILED,
-          attemptCount: { increment: 1 },
-          lastError: `${mapFailureCode(error instanceof Error ? error.message : "Final sweep failed")}:${error instanceof Error ? error.message : "Final sweep failed"}`,
-          lastTriedAt: now(),
-        },
+      // The result could not be saved. The item stays in flight and is failed below.
+      console.error("[delivery/queue] could not record result", {
+        queueEventId,
+        itemId: item.id,
+        error: error instanceof Error ? error.message : "Unknown error",
       });
     }
   }
+  await failInterruptedItems(queueEventId);
 
   const pendingCount = await prisma.deliveryQueueItem.count({
     where: { queueEventId, status: DeliveryQueueItemStatus.PENDING },
@@ -547,24 +526,42 @@ async function processQueueEvent(queueEventId: string, chunkSize: number) {
     where: { queueEventId, status: DeliveryQueueItemStatus.FAILED },
   });
 
-  await prisma.deliveryQueueEvent.update({
-    where: { id: queueEventId },
-    data: {
-      status: pendingCount > 0 || failedCount > 0 ? DeliveryQueueEventStatus.FAILED : DeliveryQueueEventStatus.COMPLETED,
-      completedAt: now(),
-      nextRetryAt: null,
-    },
+  // Out of time with people left: hand the batch back for the next run.
+  await prisma.deliveryQueueEvent.updateMany({
+    where: { id: queueEventId, status: DeliveryQueueEventStatus.RUNNING, startedAt },
+    data:
+      pendingCount > 0
+        ? { status: DeliveryQueueEventStatus.PENDING }
+        : {
+            status:
+              failedCount > 0
+                ? DeliveryQueueEventStatus.FAILED
+                : DeliveryQueueEventStatus.COMPLETED,
+            completedAt: now(),
+            nextRetryAt: null,
+          },
   });
+  return true;
 }
 
 export async function processQueueTick(input?: QueueTickInput) {
   const maxEvents = input?.maxEventsPerTick ?? DEFAULT_MAX_EVENTS_PER_TICK;
-  const chunkSize = input?.participantsPerChunk ?? DEFAULT_PARTICIPANTS_PER_CHUNK;
+  const deadline = Date.now() + (input?.timeBudgetMs ?? DEFAULT_TIME_BUDGET_MS);
   const picked = await pickNextQueueEvents(maxEvents);
 
+  let processedEvents = 0;
   for (const queueEvent of picked) {
-    await processQueueEvent(queueEvent.id, chunkSize);
+    if (Date.now() >= deadline) break;
+    try {
+      if (await processQueueEvent(queueEvent.id, deadline)) processedEvents += 1;
+    } catch (error) {
+      // One broken batch must not hold up the others. It is retried once stale.
+      console.error("[delivery/queue] batch failed", {
+        queueEventId: queueEvent.id,
+        error: error instanceof Error ? error.message : "Unknown error",
+      });
+    }
   }
 
-  return { processedEvents: picked.length };
+  return { processedEvents };
 }
