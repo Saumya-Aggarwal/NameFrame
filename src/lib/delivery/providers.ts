@@ -10,6 +10,8 @@ export type SendEmailInput = {
   subject: string;
   html: string;
   attachments?: Array<{ filename: string; contentBase64: string }>;
+  // Resend ignores a repeat of the same key for 24 hours.
+  idempotencyKey?: string;
 };
 
 export type SendEmailResult = {
@@ -19,8 +21,6 @@ export type SendEmailResult = {
   errorMessage?: string;
   failureCode?: DeliveryFailureCode;
 };
-
-const resend = new Resend(process.env.RESEND_API_KEY);
 
 export async function sendWithResend(input: SendEmailInput): Promise<SendEmailResult> {
   if (!process.env.RESEND_API_KEY) {
@@ -48,16 +48,20 @@ export async function sendWithResend(input: SendEmailInput): Promise<SendEmailRe
   }
 
   try {
-    const result = await resend.emails.send({
-      from: fromValue,
-      to: [input.to],
-      subject: input.subject,
-      html: input.html,
-      attachments: (input.attachments || []).map((a) => ({
-        filename: a.filename,
-        content: a.contentBase64,
-      })),
-    });
+    const resend = new Resend(process.env.RESEND_API_KEY);
+    const result = await resend.emails.send(
+      {
+        from: fromValue,
+        to: [input.to],
+        subject: input.subject,
+        html: input.html,
+        attachments: (input.attachments || []).map((a) => ({
+          filename: a.filename,
+          content: a.contentBase64,
+        })),
+      },
+      input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : undefined
+    );
 
     if (result.error) {
       return {
@@ -107,6 +111,7 @@ export async function sendWithNodemailerPool(input: SendEmailInput): Promise<Sen
     };
   }
 
+  let messageHandedOver = false;
   try {
     const transporter = nodemailer.createTransport({
       host: credential.host,
@@ -116,6 +121,18 @@ export async function sendWithNodemailerPool(input: SendEmailInput): Promise<Sen
         user: credential.username,
         pass: decryptText(credential.passwordEncrypted),
       },
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 30000,
+    });
+    // Nodemailer opens this stream only once it is connected and logged in.
+    transporter.use("stream", (mail, done) => {
+      const createReadStream = mail.message.createReadStream.bind(mail.message);
+      mail.message.createReadStream = (options) => {
+        messageHandedOver = true;
+        return createReadStream(options);
+      };
+      done();
     });
 
     const info = await transporter.sendMail({
@@ -129,14 +146,22 @@ export async function sendWithNodemailerPool(input: SendEmailInput): Promise<Sen
       })),
     });
 
+    // The email is out, so a failure to count it must not trigger a second one.
     const newCount = credential.sendCount + 1;
-    await prisma.smtpCredentialPool.update({
-      where: { id: credential.id },
-      data: {
-        sendCount: newCount,
-        active: newCount < credential.sendLimit,
-      },
-    });
+    await prisma.smtpCredentialPool
+      .update({
+        where: { id: credential.id },
+        data: {
+          sendCount: newCount,
+          active: newCount < credential.sendLimit,
+        },
+      })
+      .catch((error) => {
+        console.error("[delivery/provider] could not update SMTP send count", {
+          credentialId: credential.id,
+          error: error instanceof Error ? error.message : "Unknown error",
+        });
+      });
 
     return {
       ok: true,
@@ -144,11 +169,15 @@ export async function sendWithNodemailerPool(input: SendEmailInput): Promise<Sen
       providerMessageId: info.messageId,
     };
   } catch (error) {
+    // Without a refusal from the server, a message it was given may have gone out.
+    const refused = Boolean((error as { responseCode?: number })?.responseCode);
     return {
       ok: false,
       provider: EmailProvider.NODEMAILER,
       errorMessage: error instanceof Error ? error.message : "Nodemailer send failed",
-      failureCode: mapFailureCode(error instanceof Error ? error.message : "Nodemailer send failed"),
+      failureCode: messageHandedOver && !refused
+        ? "MAYBE_SENT"
+        : mapFailureCode(error instanceof Error ? error.message : "Nodemailer send failed"),
     };
   }
 }
@@ -163,7 +192,8 @@ export async function sendWithProviderFallback(input: SendEmailInput): Promise<S
     error: nodemailerResult.ok ? null : nodemailerResult.errorMessage,
     failureCode: nodemailerResult.failureCode,
   });
-  if (nodemailerResult.ok) return nodemailerResult;
+  // Don't send through a second provider what the first may have delivered.
+  if (nodemailerResult.ok || nodemailerResult.failureCode === "MAYBE_SENT") return nodemailerResult;
 
   const resendStartedAt = Date.now();
   const resendResult = await sendWithResend(input);

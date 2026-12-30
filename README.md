@@ -188,10 +188,19 @@ Recommended Vercel setup:
 - Add Cloudinary credentials.
 - Add `APP_CREDENTIAL_ENCRYPTION_KEY` before saving SMTP credentials.
 - Add `NODEMAILER_FROM` for the certificate sender identity.
-- Add `CRON_SECRET` if using the delivery cron endpoint.
+- Add `CRON_SECRET` (a random string of 16 or more letters and numbers). Without it, queued bulk emails are not sent.
 - Keep `npm run build` as the build command.
 
 The current `next.config.ts` skips TypeScript and ESLint validation during build. This allows deployment while the refactor is in progress, but type and lint issues should be cleaned up before treating the app as production-stable.
+
+### Bulk Email Queue
+
+Bulk sends from free accounts wait in a queue. `vercel.json` has Vercel call `/api/cron/delivery/process` once a day at 03:00 UTC, which sends what is waiting. On Vercel's Hobby plan that call can come any time in the hour, and a schedule that runs more than once a day fails the deployment. On Pro, change `schedule` to run more often.
+
+- A run stops after about 220 seconds. What is left goes out in the next run.
+- An email is tried up to three times. If sending was cut off and the email may have gone out, it is marked failed with `MAYBE_SENT` and is not sent again by itself.
+- A batch that nobody started within 72 hours of being due is marked `EXPIRED` instead of being sent.
+- To pause sending, use **Disable Cron Jobs** in the Vercel project.
 
 ## Useful Routes
 
@@ -220,7 +229,7 @@ The current `next.config.ts` skips TypeScript and ESLint validation during build
 | `POST /api/send-email/schedule` | Schedule certificate delivery |
 | `GET /api/verify/[code]` | Verify certificate by code |
 | `POST /api/admin/smtp-credentials` | Save encrypted SMTP credentials |
-| `POST /api/cron/delivery/process` | Process scheduled or pending delivery queue work |
+| `GET` or `POST /api/cron/delivery/process` | Process scheduled or pending delivery queue work |
 
 ## Current Caveats
 
@@ -228,7 +237,7 @@ The current `next.config.ts` skips TypeScript and ESLint validation during build
 - Build currently ignores TypeScript and ESLint errors through `next.config.ts`.
 - Generated Prisma client files may change after `prisma generate`.
 - Certificate generation and delivery depend on valid Cloudinary, database, and email-provider configuration.
-- Queue processing requires either a pro-triggered immediate tick or a cron call to the delivery processor.
+- Queue processing requires either a pro-triggered immediate tick or the daily cron call to the delivery processor. Scheduled sends also wait for that call.
 
 ## Authors
 
